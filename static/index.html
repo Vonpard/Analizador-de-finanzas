@@ -276,7 +276,7 @@
 
       <div class="caja-registro">
         <textarea id="texto-gasto" rows="2" placeholder="Ej: ayer me compré un café por 2.50 y hoy pagué 45 del súper..."></textarea>
-        <button onclick="registrarGasto()">Registrar gasto</button>
+        <button id="boton-registrar" onclick="registrarGasto()">Registrar gasto</button>
         <div id="confirmacion"></div>
       </div>
 
@@ -331,47 +331,107 @@ function cambiarVista(nombre) {
   }
 }
 
+let registrando = false;
+
+function mostrarMensaje(texto, esError = false) {
+  const el = document.getElementById("confirmacion");
+  el.textContent = texto;
+  el.style.color = esError ? "var(--sello-rojo)" : "var(--sello-verde)";
+}
+
+async function leerError(res) {
+  try {
+    const data = await res.json();
+    if (typeof data.detail === "string") return data.detail;
+  } catch (_) { /* la respuesta no era JSON */ }
+  return `Error del servidor (${res.status}).`;
+}
+
 async function registrarGasto() {
+  if (registrando) return;  // evita duplicados por doble clic o Enter repetido
   const input = document.getElementById("texto-gasto");
+  const boton = document.getElementById("boton-registrar");
   const texto = input.value.trim();
   if (!texto) return;
 
-  document.getElementById("confirmacion").innerText = "procesando…";
+  registrando = true;
+  boton.disabled = true;
+  mostrarMensaje("procesando…");
 
-  const formData = new FormData();
-  formData.append("texto", texto);
+  try {
+    const res = await fetch("/registrar", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ texto }),
+    });
+    if (!res.ok) {
+      mostrarMensaje(`✗ ${await leerError(res)}`, true);
+      return;
+    }
+    const data = await res.json();
 
-  const res = await fetch("/registrar", { method: "POST", body: formData });
-  const data = await res.json();
+    const partes = [];
+    if (data.gastos_guardados.length) {
+      partes.push("✓ registrado: " + data.gastos_guardados.map(g => `${g.descripcion} ($${g.monto.toFixed(2)})`).join(", "));
+    }
+    if (data.omitidos.length) {
+      partes.push("omitido: " + data.omitidos.map(g => `${g.descripcion} (${g.motivo})`).join(", "));
+    }
+    if (!partes.length) partes.push("No se detectó ningún gasto en el mensaje.");
+    mostrarMensaje(partes.join(" · "), !data.gastos_guardados.length);
 
-  const resumen = data.gastos_guardados.map(g => `${g.descripcion} ($${g.monto})`).join(", ");
-  document.getElementById("confirmacion").innerText = `✓ registrado: ${resumen}`;
-  input.value = "";
+    if (data.gastos_guardados.length) {
+      input.value = "";
+      cargarLista();
+    }
+  } catch (e) {
+    mostrarMensaje("✗ No se pudo conectar con el servidor.", true);
+  } finally {
+    registrando = false;
+    boton.disabled = false;
+  }
+}
 
-  cargarLista();
+function crearSpan(clase, texto) {
+  const span = document.createElement("span");
+  span.className = clase;
+  span.textContent = texto;  // textContent: nunca interpreta HTML (evita XSS)
+  return span;
 }
 
 async function cargarLista() {
-  const res = await fetch("/gastos?limite=20");
-  const data = await res.json();
   const cont = document.getElementById("lista-gastos");
-  cont.innerHTML = "";
+  let data;
+  try {
+    const res = await fetch("/gastos?limite=20");
+    if (!res.ok) throw new Error(await leerError(res));
+    data = await res.json();
+  } catch (e) {
+    cont.replaceChildren(crearSpan("meta", "No se pudo cargar la lista de gastos."));
+    return;
+  }
 
+  cont.replaceChildren();
   let total = 0;
   data.gastos.forEach(g => {
     total += g.monto;
     const div = document.createElement("div");
     div.className = "linea-item";
-    div.innerHTML = `
-      <span class="desc">${g.descripcion}</span>
-      <span class="puntos"></span>
-      <span class="monto">$${g.monto.toFixed(2)}</span>
-      <span class="meta" style="flex-basis: 100%;"><span class="sello-categoria">${g.categoria}</span>${g.fecha}</span>
-    `;
+
+    const meta = crearSpan("meta", "");
+    meta.style.flexBasis = "100%";
+    meta.append(crearSpan("sello-categoria", g.categoria), g.fecha);
+
+    div.append(
+      crearSpan("desc", g.descripcion),
+      crearSpan("puntos", ""),
+      crearSpan("monto", `$${g.monto.toFixed(2)}`),
+      meta,
+    );
     cont.appendChild(div);
   });
 
-  document.getElementById("total-mostrado").innerText = `$${total.toFixed(2)}`;
+  document.getElementById("total-mostrado").textContent = `$${total.toFixed(2)}`;
 }
 
 async function cargarGraficaCategoria() {
@@ -394,10 +454,22 @@ async function cargarGraficaCategoria() {
 
   const totalGeneral = data.resumen.reduce((acc, r) => acc + r.total, 0);
   const mayorCategoria = data.resumen[0];
-  document.getElementById("totales-rapidos").innerHTML = `
-    <div class="item"><div class="label">Total general</div><div class="valor">$${totalGeneral.toFixed(2)}</div></div>
-    <div class="item"><div class="label">Mayor categoría</div><div class="valor">${mayorCategoria ? mayorCategoria.categoria : "—"}</div></div>
-  `;
+  const tarjeta = (etiqueta, valor) => {
+    const item = document.createElement("div");
+    item.className = "item";
+    const label = document.createElement("div");
+    label.className = "label";
+    label.textContent = etiqueta;
+    const val = document.createElement("div");
+    val.className = "valor";
+    val.textContent = valor;  // la categoría viene de la IA: nunca como HTML
+    item.append(label, val);
+    return item;
+  };
+  document.getElementById("totales-rapidos").replaceChildren(
+    tarjeta("Total general", `$${totalGeneral.toFixed(2)}`),
+    tarjeta("Mayor categoría", mayorCategoria ? mayorCategoria.categoria : "—"),
+  );
 }
 
 async function cargarGraficaMes() {
